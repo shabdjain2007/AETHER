@@ -1,0 +1,520 @@
+From 76a566bdd54ffb9a0558f7bf0ea4d2500f721900 Mon Sep 17 00:00:00 2001
+From: Taiyou <taiyou@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 09:34:38 +0000
+Subject: [PATCH] Add execution engine milestone 1
+
+---
+ .gitignore               |  6 +++
+ README.md                |  4 ++
+ aether_exec/__init__.py  |  0
+ aether_exec/audit.py     | 18 ++++++++
+ aether_exec/contracts.py | 35 +++++++++++++++
+ aether_exec/desktop.py   | 77 +++++++++++++++++++++++++++++++
+ aether_exec/engine.py    | 97 ++++++++++++++++++++++++++++++++++++++++
+ aether_exec/security.py  | 62 +++++++++++++++++++++++++
+ docs/execution-engine.md | 25 +++++++++++
+ example.py               | 19 ++++++++
+ requirements.txt         |  3 ++
+ tests/test_engine.py     | 70 +++++++++++++++++++++++++++++
+ 12 files changed, 416 insertions(+)
+ create mode 100644 .gitignore
+ create mode 100644 aether_exec/__init__.py
+ create mode 100644 aether_exec/audit.py
+ create mode 100644 aether_exec/contracts.py
+ create mode 100644 aether_exec/desktop.py
+ create mode 100644 aether_exec/engine.py
+ create mode 100644 aether_exec/security.py
+ create mode 100644 docs/execution-engine.md
+ create mode 100644 example.py
+ create mode 100644 requirements.txt
+ create mode 100644 tests/test_engine.py
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..2758eff
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,6 @@
++__pycache__/
++*.py[cod]
++.pytest_cache/
++.venv/
++.env
++*.db
+diff --git a/README.md b/README.md
+index 63f4c84..469a5cb 100644
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,6 @@
+ # AETHER
+ idk man i just got here
++
++
++## Execution engine
++See [docs/execution-engine.md](docs/execution-engine.md).
+diff --git a/aether_exec/__init__.py b/aether_exec/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/aether_exec/audit.py b/aether_exec/audit.py
+new file mode 100644
+index 0000000..d8abd87
+--- /dev/null
++++ b/aether_exec/audit.py
+@@ -0,0 +1,18 @@
++"""SQLite audit log and durable duplicate guard. Parameter values are never stored."""
++import sqlite3, time
++
++class AuditLog:
++    def __init__(self, path: str = "aether_audit.db"):
++        self.db = sqlite3.connect(path, isolation_level=None)
++        self.db.execute("CREATE TABLE IF NOT EXISTS claimed(task_id TEXT PRIMARY KEY)")
++        self.db.execute("CREATE TABLE IF NOT EXISTS events(ts REAL, task_id TEXT, intent TEXT, status TEXT)")
++
++    def claim(self, task_id: str) -> bool:
++        try:
++            self.db.execute("INSERT INTO claimed VALUES (?)", (task_id,))
++            return True
++        except sqlite3.IntegrityError:
++            return False
++
++    def record(self, task_id: str, intent: str, status: str) -> None:
++        self.db.execute("INSERT INTO events VALUES (?,?,?,?)", (time.time(), task_id, intent, status))
+diff --git a/aether_exec/contracts.py b/aether_exec/contracts.py
+new file mode 100644
+index 0000000..1ee7711
+--- /dev/null
++++ b/aether_exec/contracts.py
+@@ -0,0 +1,35 @@
++"""PROPOSED shared contract: agree with Developer 1 before freezing."""
++from enum import StrEnum
++from typing import Any
++from pydantic import BaseModel, ConfigDict, Field
++
++class TaskStatus(StrEnum):
++    PENDING = "pending"
++    PLANNING = "planning"
++    AWAITING_APPROVAL = "awaiting_approval"
++    EXECUTING = "executing"
++    VERIFYING = "verifying"
++    COMPLETED = "completed"
++    FAILED = "failed"
++    CANCELLED = "cancelled"
++
++class RiskLevel(StrEnum):
++    LOW = "low"
++    MEDIUM = "medium"
++    HIGH = "high"
++
++class TaskRequest(BaseModel):
++    model_config = ConfigDict(extra="forbid", frozen=True)
++    task_id: str = Field(min_length=1, max_length=128)
++    intent: str
++    parameters: dict[str, Any] = Field(default_factory=dict)
++    risk_level: RiskLevel = RiskLevel.LOW
++    requires_approval: bool = False
++    context: dict[str, Any] = Field(default_factory=dict)
++
++class TaskResult(BaseModel):
++    task_id: str
++    status: TaskStatus
++    message: str
++    verified: bool = False
++    result: dict[str, Any] = Field(default_factory=dict)
+diff --git a/aether_exec/desktop.py b/aether_exec/desktop.py
+new file mode 100644
+index 0000000..a302e6c
+--- /dev/null
++++ b/aether_exec/desktop.py
+@@ -0,0 +1,77 @@
++"""Windows backend (pywinauto, UIA). Methods block, so the engine runs them in threads."""
++import subprocess, threading, time
++from typing import Protocol
++from .security import APPS
++
++class Stopped(Exception):
++    pass
++
++class Desktop(Protocol):
++    def launch(self, app: str, stop: threading.Event) -> int: ...
++    def is_open(self, app: str, hwnd: int) -> bool: ...
++    def read_text(self, hwnd: int) -> str: ...
++    def type_text(self, hwnd: int, text: str, stop: threading.Event) -> None: ...
++
++SPECIAL = set("+^%~(){}[]")
++
++def escape(ch: str) -> str:
++    if ch == "\n":
++        return "{ENTER}"
++    if ch == "\t":
++        return "{TAB}"
++    return "{" + ch + "}" if ch in SPECIAL else ch
++
++class WindowsDesktop:
++    def __init__(self, timeout: float = 15):
++        self.timeout = timeout
++
++    def _find(self, app: str) -> list[int]:
++        from pywinauto import findwindows
++        spec = APPS[app]
++        return findwindows.find_windows(class_name=spec["class_name"], title_re=spec["title_re"])
++
++    def launch(self, app: str, stop: threading.Event) -> int:
++        """Reuses an open window, so a retry never opens a second copy."""
++        if not (found := self._find(app)):
++            if stop.is_set():
++                raise Stopped
++            subprocess.Popen([APPS[app]["exe"]], shell=False)
++        end = time.monotonic() + self.timeout
++        while not found:
++            if stop.wait(0.25):
++                raise Stopped
++            if time.monotonic() > end:
++                raise TimeoutError(f"No {app} window appeared")
++            found = self._find(app)
++        return found[0]
++
++    def is_open(self, app: str, hwnd: int) -> bool:
++        return hwnd in self._find(app)
++
++    def _editor(self, hwnd: int):
++        from pywinauto import Desktop as UIADesktop
++        window = UIADesktop(backend="uia").window(handle=hwnd).wrapper_object()
++        for kind in ("Document", "Edit"):
++            if found := window.descendants(control_type=kind):
++                return found[0]
++        raise LookupError("Text editor element not found")
++
++    def read_text(self, hwnd: int) -> str:
++        editor = self._editor(hwnd)
++        try:
++            text = editor.iface_text.DocumentRange.GetText(-1)
++        except Exception:
++            text = editor.iface_value.CurrentValue
++        return text.replace("\r\n", "\n").replace("\r", "\n")
++
++    def type_text(self, hwnd: int, text: str, stop: threading.Event) -> None:
++        import win32gui
++        from pywinauto.keyboard import send_keys
++        editor = self._editor(hwnd)
++        editor.set_focus()
++        for ch in text:
++            if stop.is_set():
++                raise Stopped
++            if win32gui.GetForegroundWindow() != hwnd:
++                raise RuntimeError("Focus changed (possible dialog); typing aborted")
++            send_keys(escape(ch), with_spaces=True, pause=0.01)
+diff --git a/aether_exec/engine.py b/aether_exec/engine.py
+new file mode 100644
+index 0000000..790fc34
+--- /dev/null
++++ b/aether_exec/engine.py
+@@ -0,0 +1,97 @@
++import asyncio, threading, time
++from collections.abc import Callable
++from pydantic import ValidationError
++from .audit import AuditLog
++from .contracts import TaskRequest, TaskResult, TaskStatus as S
++from .desktop import Desktop, Stopped
++from .security import AppParams, ApprovalVerifier, Denied, TypeParams, validate
++
++Listener = Callable[[str, S], None]
++
++class ExecutionEngine:
++    def __init__(self, desktop: Desktop, audit: AuditLog, approvals: ApprovalVerifier,
++                 on_event: Listener = lambda task_id, status: None, timeout: float = 45):
++        self.desktop, self.audit, self.approvals = desktop, audit, approvals
++        self.on_event, self.timeout = on_event, timeout
++        self._stops: dict[str, threading.Event] = {}
++        self._lock = asyncio.Lock()  # one mouse and keyboard, one task at a time
++        self.halted = False
++
++    def cancel(self, task_id: str) -> None:
++        if stop := self._stops.get(task_id):
++            stop.set()
++
++    def emergency_stop(self) -> None:
++        self.halted = True
++        for stop in self._stops.values():
++            stop.set()
++
++    def _emit(self, req: TaskRequest, status: S) -> None:
++        self.audit.record(req.task_id, req.intent, status)
++        self.on_event(req.task_id, status)
++
++    def _end(self, req, status, message, verified=False, result=None) -> TaskResult:
++        self._emit(req, status)
++        return TaskResult(task_id=req.task_id, status=status, message=message,
++                          verified=verified, result=result or {})
++
++    async def execute(self, req: TaskRequest) -> TaskResult:
++        if self.halted:
++            return self._end(req, S.CANCELLED, "Emergency stop is active")
++        try:
++            params, needs_approval = validate(req)
++        except ValidationError:
++            return self._end(req, S.FAILED, "Invalid parameters")
++        except Denied as exc:
++            return self._end(req, S.FAILED, str(exc))
++        if needs_approval and not self.approvals.verify(req):
++            return self._end(req, S.AWAITING_APPROVAL, "Valid user approval required")
++        if not self.audit.claim(req.task_id):
++            return self._end(req, S.FAILED, "Duplicate task_id; not executed again")
++        stop = self._stops[req.task_id] = threading.Event()
++        try:
++            async with self._lock:
++                if stop.is_set():
++                    raise Stopped
++                return await self._run(req, params, stop)
++        except Stopped:
++            return self._end(req, S.CANCELLED, "Cancelled; some actions may already have happened")
++        finally:
++            stop.set()
++            self._stops.pop(req.task_id, None)
++
++    async def _run(self, req: TaskRequest, params: AppParams, stop: threading.Event) -> TaskResult:
++        self._emit(req, S.EXECUTING)
++        timer = threading.Timer(self.timeout, stop.set)
++        timer.start()
++        started = time.monotonic()
++        work = asyncio.create_task(asyncio.to_thread(self._act, req, params, stop))
++        try:
++            verified = await asyncio.shield(work)
++        except asyncio.CancelledError:
++            stop.set()
++            await asyncio.wait([work])  # keep the lock until input has stopped
++            self._emit(req, S.CANCELLED)
++            raise
++        except Stopped:
++            if time.monotonic() - started >= self.timeout:
++                return self._end(req, S.FAILED, "Timed out")
++            raise
++        except Exception as exc:  # boundary: always return a structured result
++            return self._end(req, S.FAILED, f"{type(exc).__name__}: {exc}")
++        finally:
++            timer.cancel()
++        if not verified:
++            return self._end(req, S.FAILED, "Action sent but the result could not be verified")
++        return self._end(req, S.COMPLETED, "Verified", True, {"app": params.app})
++
++    def _act(self, req: TaskRequest, params: AppParams, stop: threading.Event) -> bool:
++        hwnd = self.desktop.launch(params.app, stop)
++        if not isinstance(params, TypeParams):
++            self.on_event(req.task_id, S.VERIFYING)
++            return self.desktop.is_open(params.app, hwnd)
++        before = self.desktop.read_text(hwnd)
++        self.desktop.type_text(hwnd, params.text, stop)
++        self.on_event(req.task_id, S.VERIFYING)
++        after = self.desktop.read_text(hwnd)
++        return after.count(params.text) > before.count(params.text)
+diff --git a/aether_exec/security.py b/aether_exec/security.py
+new file mode 100644
+index 0000000..020fe62
+--- /dev/null
++++ b/aether_exec/security.py
+@@ -0,0 +1,62 @@
++"""Server-side policy. Nothing the LLM sends can lower a requirement."""
++import hashlib, hmac, json, time
++from pydantic import BaseModel, ConfigDict, Field
++from .contracts import RiskLevel, TaskRequest
++
++# Deliberately no shells, terminals, Run dialog or browsers.
++APPS = {
++    "notepad": {"exe": "notepad.exe", "class_name": "Notepad", "title_re": r".*Notepad$"},
++    "calculator": {"exe": "calc.exe", "class_name": "ApplicationFrameWindow", "title_re": r"^Calculator$"},
++    "paint": {"exe": "mspaint.exe", "class_name": "MSPaintApp", "title_re": r".*Paint$"},
++}
++
++class AppParams(BaseModel):
++    model_config = ConfigDict(extra="forbid")
++    app: str
++
++class TypeParams(AppParams):
++    text: str = Field(min_length=1, max_length=2000, pattern=r"^[^\x00-\x08\x0b-\x1f\x7f]+$")
++
++ACTIONS: dict[str, tuple[type[AppParams], RiskLevel]] = {
++    "app.launch": (AppParams, RiskLevel.LOW),
++    "keyboard.type": (TypeParams, RiskLevel.MEDIUM),
++}
++RANK = {RiskLevel.LOW: 0, RiskLevel.MEDIUM: 1, RiskLevel.HIGH: 2}
++
++class Denied(Exception):
++    pass
++
++def validate(req: TaskRequest) -> tuple[AppParams, bool]:
++    if req.intent not in ACTIONS:
++        raise Denied(f"Intent not allowed: {req.intent}")
++    model, base = ACTIONS[req.intent]
++    params = model.model_validate(req.parameters)
++    if params.app not in APPS:
++        raise Denied("Application not on the allowlist")
++    if isinstance(params, TypeParams) and params.app != "notepad":
++        raise Denied("Typing is only allowed in Notepad in this milestone")
++    risk = max(base, req.risk_level, key=RANK.__getitem__)
++    return params, req.requires_approval or risk == RiskLevel.HIGH
++
++class ApprovalVerifier:
++    """Tokens come from the trusted approval UI, never from the LLM process."""
++    def __init__(self, key: bytes):
++        if len(key) < 32:
++            raise ValueError("Approval key must be at least 32 bytes")
++        self._key = key
++
++    def _sign(self, req: TaskRequest, expires: int) -> str:
++        body = json.dumps([req.task_id, req.intent, req.parameters, expires], sort_keys=True)
++        return hmac.new(self._key, body.encode(), hashlib.sha256).hexdigest()
++
++    def issue(self, req: TaskRequest, ttl: int = 120) -> str:
++        expires = int(time.time()) + ttl
++        return f"{expires}.{self._sign(req, expires)}"
++
++    def verify(self, req: TaskRequest) -> bool:
++        try:
++            expires, sig = str(req.context["approval_token"]).split(".", 1)
++            return int(expires) >= time.time() and hmac.compare_digest(
++                sig.encode(), self._sign(req, int(expires)).encode())
++        except (KeyError, ValueError, TypeError):
++            return False
+diff --git a/docs/execution-engine.md b/docs/execution-engine.md
+new file mode 100644
+index 0000000..440294e
+--- /dev/null
++++ b/docs/execution-engine.md
+@@ -0,0 +1,25 @@
++# AETHER execution engine: milestone 1
++
++Run (Python 3.11): `pip install -r requirements.txt`, `python -m pytest`, then `python example.py` on Windows 11.
++
++## Layout
++contracts (shared schema), security (policy, approvals), engine (state, cancel, verify),
++desktop (UI Automation), audit (SQLite).
++
++## To agree with Developer 1
++| Topic | Proposal |
++|---|---|
++| Schema | `TaskRequest` / `TaskResult` in contracts.py; unknown fields rejected |
++| Interface | `await engine.execute(request) -> TaskResult` (wrap in FastAPI later) |
++| Intents | `app.launch {app}`, `keyboard.type {app, text}` |
++| Risk | Engine takes the stricter of its own policy and yours |
++| Approval | Trusted UI holds the key and issues a token into `context.approval_token`; resend the same task_id |
++| Events | `on_event(task_id, status)`; may be called from a worker thread, so keep it thread-safe |
++| Retries | A claimed task_id never runs again; a retry needs a new task_id |
++| States | `pending` and `planning` belong to the orchestrator |
++
++## Known limits
++- The Windows backend is untested on real Windows. Window classes and titles assume an English Windows 11 and need checking.
++- Not built: mouse, screenshots, Playwright, file operations, credential vault, retry policy, global stop hotkey.
++- Cancellation is cooperative: a hung UI Automation call cannot be killed.
++- Keep the approval key out of the LLM process (Credential Manager in production).
+diff --git a/example.py b/example.py
+new file mode 100644
+index 0000000..1c7dfd0
+--- /dev/null
++++ b/example.py
+@@ -0,0 +1,19 @@
++"""Run on Windows 11: python example.py"""
++import asyncio, secrets
++from uuid import uuid4
++from aether_exec.audit import AuditLog
++from aether_exec.contracts import TaskRequest
++from aether_exec.desktop import WindowsDesktop
++from aether_exec.engine import ExecutionEngine
++from aether_exec.security import ApprovalVerifier
++
++async def main() -> None:
++    engine = ExecutionEngine(WindowsDesktop(), AuditLog(),
++                             ApprovalVerifier(secrets.token_bytes(32)),
++                             on_event=lambda t, s: print("event:", s))
++    for intent, params in [("app.launch", {"app": "notepad"}),
++                           ("keyboard.type", {"app": "notepad", "text": "Hello from AETHER (100%)"})]:
++        req = TaskRequest(task_id=str(uuid4()), intent=intent, parameters=params)
++        print((await engine.execute(req)).model_dump_json())
++
++asyncio.run(main())
+diff --git a/requirements.txt b/requirements.txt
+new file mode 100644
+index 0000000..5140e37
+--- /dev/null
++++ b/requirements.txt
+@@ -0,0 +1,3 @@
++pydantic>=2
++pywinauto; sys_platform == "win32"
++pytest
+diff --git a/tests/test_engine.py b/tests/test_engine.py
+new file mode 100644
+index 0000000..5a41b5a
+--- /dev/null
++++ b/tests/test_engine.py
+@@ -0,0 +1,70 @@
++import asyncio
++from aether_exec.audit import AuditLog
++from aether_exec.contracts import TaskRequest, TaskStatus as S
++from aether_exec.desktop import Stopped, escape
++from aether_exec.engine import ExecutionEngine
++from aether_exec.security import ApprovalVerifier
++
++class Fake:
++    def __init__(self, drop=False, slow=False):
++        self.text, self.drop, self.slow, self.launches = "", drop, slow, 0
++    def launch(self, app, stop):
++        self.launches += 1
++        if self.slow and stop.wait(2):
++            raise Stopped
++        return 1
++    def is_open(self, app, hwnd): return True
++    def read_text(self, hwnd): return self.text
++    def type_text(self, hwnd, text, stop):
++        if not self.drop:
++            self.text += text
++
++approvals = ApprovalVerifier(b"k" * 32)
++
++def make(fake, **kw): return ExecutionEngine(fake, AuditLog(":memory:"), approvals, **kw)
++
++def req(intent="app.launch", tid="t1", **kw):
++    kw.setdefault("parameters", {"app": "notepad"})
++    return TaskRequest(task_id=tid, intent=intent, **kw)
++
++def run(engine, r): return asyncio.run(engine.execute(r))
++
++def typing(): return req("keyboard.type", parameters={"app": "notepad", "text": "hi"})
++
++def test_launch_and_duplicate():
++    fake = Fake(); engine = make(fake)
++    assert run(engine, req()).verified
++    assert run(engine, req()).status == S.FAILED and fake.launches == 1
++
++def test_typing_is_verified():
++    assert run(make(Fake()), typing()).status == S.COMPLETED
++    assert not run(make(Fake(drop=True)), typing()).verified
++
++def test_denials():
++    for r in (req("shell.run"), req(parameters={"app": "cmd"}),
++              req(parameters={"app": "notepad", "x": 1})):
++        fake = Fake()
++        assert run(make(fake), r).status == S.FAILED and fake.launches == 0
++
++def test_approval_bound_to_task():
++    engine = make(Fake())
++    r = req(risk_level="high")
++    assert run(engine, r).status == S.AWAITING_APPROVAL
++    token = approvals.issue(r)
++    other = req(tid="t2", risk_level="high", context={"approval_token": token})
++    assert run(engine, other).status == S.AWAITING_APPROVAL
++    ok = r.model_copy(update={"context": {"approval_token": token}})
++    assert run(engine, ok).status == S.COMPLETED
++
++def test_timeout_and_emergency_stop():
++    assert run(make(Fake(slow=True), timeout=0.1), req()).message == "Timed out"
++    async def scenario():
++        engine = make(Fake(slow=True))
++        task = asyncio.create_task(engine.execute(req()))
++        await asyncio.sleep(0.1)
++        engine.emergency_stop()
++        return await task
++    assert asyncio.run(scenario()).status == S.CANCELLED
++
++def test_escape():
++    assert escape("%") == "{%}" and escape("\n") == "{ENTER}"
+-- 
+2.43.0
+
